@@ -21,6 +21,9 @@ logger = logging.getLogger("wakeword-client")
 SAMPLE_RATE = 48000
 CHANNELS = 1
 
+# Topic the agent listens on for audio recorded before it joined
+PRE_CONNECT_TOPIC = "lk.agent.pre-connect-audio-buffer"
+
 
 def play_sound(filename: str) -> None:
     """Play a WAV file from the sounds/ directory (non-blocking)."""
@@ -49,6 +52,8 @@ class RoomSession:
         )
         self._mic = None
         self._player = None
+        # Mic audio recorded before the agent joins; set to None once sent
+        self._preconnect: list[bytes] | None = []
 
     async def __aenter__(self):
         # --- Auth: create a short-lived JWT token for this room ---
@@ -78,7 +83,23 @@ class RoomSession:
         )
         self._player = self._devices.open_output()
 
+        # --- Pre-connect buffer: keep a copy of mic audio until the agent joins ---
+        source = self._mic.source
+        capture_frame = source.capture_frame
+
+        async def capture_and_buffer(frame: rtc.AudioFrame) -> None:
+            if self._preconnect is not None:
+                self._preconnect.append(bytes(frame.data))
+            await capture_frame(frame)
+
+        source.capture_frame = capture_and_buffer
+
         # --- Room event handlers ---
+        @self._room.on("local_track_subscribed")
+        def on_local_track_subscribed(track):
+            """Agent subscribed to our mic - send it what we recorded so far."""
+            asyncio.create_task(self._send_preconnect_audio(track.sid))
+
         @self._room.on("track_subscribed")
         def on_track_subscribed(track, publication, participant):
             """Agent published an audio track - start playing it."""
@@ -146,13 +167,36 @@ class RoomSession:
 
         # Create an audio track from the mic and publish it so the agent can hear us
         track = rtc.LocalAudioTrack.create_audio_track("microphone", self._mic.source)
-        opts = rtc.TrackPublishOptions(source=rtc.TrackSource.SOURCE_MICROPHONE)
+        # preconnect_buffer=True tells the agent to wait for our buffered audio
+        opts = rtc.TrackPublishOptions(
+            source=rtc.TrackSource.SOURCE_MICROPHONE,
+            preconnect_buffer=True,
+        )
         await self._room.local_participant.publish_track(track, opts)
         logger.info("Published mic track")
 
         # Start the speaker output
         await self._player.start()
         return self
+
+    async def _send_preconnect_audio(self, track_sid: str):
+        """Send the buffered mic audio to the agent as raw 16-bit PCM."""
+        if self._preconnect is None:
+            return
+        data = b"".join(self._preconnect)
+        self._preconnect = None  # stop buffering
+        writer = await self._room.local_participant.stream_bytes(
+            "preconnect-audio",
+            topic=PRE_CONNECT_TOPIC,
+            attributes={
+                "trackId": track_sid,
+                "sampleRate": str(SAMPLE_RATE),
+                "channels": str(CHANNELS),
+            },
+        )
+        await writer.write(data)
+        await writer.aclose()
+        logger.info("Sent %.1fs of pre-connect audio", len(data) / (SAMPLE_RATE * CHANNELS * 2))
 
     async def run(self):
         """Block until the agent leaves the room."""

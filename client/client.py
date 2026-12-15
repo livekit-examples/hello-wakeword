@@ -46,9 +46,10 @@ async def main_loop() -> None:
         # Step 1: Wait for the user to say the wakeword
         await wait_for_wakeword()
 
-        # Step 2: Play entry chime and pause briefly
+        # Step 2: Play entry chime (non-blocking). No pause here: the room
+        # session opens the mic right away and buffers what the user says
+        # while connecting, so "hey livekit, <question>" works in one breath.
         play_sound("in.wav")
-        await asyncio.sleep(1.5)
 
         # Step 3: Connect to a new LiveKit room and talk with the agent
         try:
